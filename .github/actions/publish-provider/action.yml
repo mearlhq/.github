@@ -1,0 +1,17 @@
+name: Publish a verified Provider archive
+description: Publish an existing npm archive or verify the same version already exists.
+inputs:
+  archive:
+    required: true
+    description: Path to the verified npm archive
+  version:
+    required: true
+    description: Provider version
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        PROVIDER_ARCHIVE: ${{ inputs.archive }}
+        PROVIDER_VERSION: ${{ inputs.version }}
+      run: node "$GITHUB_ACTION_PATH/publish-package.mjs" "$PROVIDER_ARCHIVE" "$PROVIDER_VERSION"
