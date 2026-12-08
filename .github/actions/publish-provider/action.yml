@@ -1,17 +1,113 @@
-name: Publish a verified Provider archive
-description: Publish an existing npm archive or verify the same version already exists.
+name: Deliver a verified Provider release
+description: Publish the verified npm archive and attach the same archive to the source tag.
 inputs:
   archive:
     required: true
-    description: Path to the verified npm archive
+    description: Filename of the verified npm archive
   version:
     required: true
     description: Provider version
+  notes_zh:
+    description: Simplified Chinese release notes
+    default: ''
+  notes_en:
+    description: English release notes
+    default: ''
 runs:
   using: composite
   steps:
-    - shell: bash
+    - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      with:
+        persist-credentials: false
+    - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+      with:
+        node-version: '24'
+        registry-url: https://registry.npmjs.org
+        package-manager-cache: false
+    - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      with:
+        name: verified-provider-package
+        path: release
+    - name: Check the release tag, archive, and notes
+      id: github-release
       env:
-        PROVIDER_ARCHIVE: ${{ inputs.archive }}
-        PROVIDER_VERSION: ${{ inputs.version }}
-      run: node "$GITHUB_ACTION_PATH/publish-package.mjs" "$PROVIDER_ARCHIVE" "$PROVIDER_VERSION"
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        RELEASE_ARCHIVE: ${{ inputs.archive }}
+        NOTES_ZH: ${{ inputs.notes_zh }}
+        NOTES_EN: ${{ inputs.notes_en }}
+      shell: bash
+      run: |
+        (cd release && sha256sum --check SHA256SUMS)
+        tag="v$RELEASE_VERSION"
+        refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+        tagged_commit=$(awk '$2 ~ /\^\{\}$/ { peeled = $1; next } NF { tag = $1 } END { print (peeled ? peeled : tag) }' <<< "$refs")
+        if [[ -n "$tagged_commit" ]]; then
+          test "$tagged_commit" = "$GITHUB_SHA"
+        fi
+
+        prerelease=false
+        if [[ "$RELEASE_VERSION" == *-beta.* ]]; then prerelease=true; fi
+        printf 'prerelease=%s\n' "$prerelease" >> "$GITHUB_OUTPUT"
+        release_endpoint="repos/$GITHUB_REPOSITORY/releases/tags/$tag"
+        if gh api "$release_endpoint" > "$RUNNER_TEMP/provider-release.json" 2> "$RUNNER_TEMP/provider-release.err"; then
+          test "$tagged_commit" = "$GITHUB_SHA"
+          jq -e --argjson prerelease "$prerelease" '.draft == false and .prerelease == $prerelease' "$RUNNER_TEMP/provider-release.json"
+          if jq -e --arg archive "$RELEASE_ARCHIVE" 'any(.assets[]; .name == $archive)' "$RUNNER_TEMP/provider-release.json" >/dev/null; then
+            gh release download "$tag" --pattern "$RELEASE_ARCHIVE" --dir "$RUNNER_TEMP/existing"
+            cmp "$RUNNER_TEMP/existing/$RELEASE_ARCHIVE" "release/$RELEASE_ARCHIVE"
+            echo 'operation=verified' >> "$GITHUB_OUTPUT"
+          else
+            echo 'operation=upload' >> "$GITHUB_OUTPUT"
+          fi
+        else
+          grep -Eq '\(HTTP 404\)$' "$RUNNER_TEMP/provider-release.err"
+          if [[ -n "${NOTES_ZH//[[:space:]]/}" && -n "${NOTES_EN//[[:space:]]/}" ]]; then
+            printf '## 简体中文\n\n%s\n\n## English\n\n%s\n' "$NOTES_ZH" "$NOTES_EN" > "$RUNNER_TEMP/provider-notes.md"
+          else
+            test -z "$NOTES_ZH$NOTES_EN"
+            notes="changelogs/$tag.md"
+            if grep -Eq '^## 简体中文[[:space:]]*$' "$notes" && grep -Eq '^## English[[:space:]]*$' "$notes"; then
+              cp "$notes" "$RUNNER_TEMP/provider-notes.md"
+            else
+              test -s "$notes"
+              test -s "changelogs/$tag.en.md"
+              printf '## 简体中文\n\n%s\n\n## English\n\n%s\n' "$(cat "$notes")" "$(cat "changelogs/$tag.en.md")" > "$RUNNER_TEMP/provider-notes.md"
+            fi
+          fi
+          echo 'operation=create' >> "$GITHUB_OUTPUT"
+        fi
+    - name: Publish the verified archive to npm
+      shell: bash
+      env:
+        RELEASE_ARCHIVE: ${{ inputs.archive }}
+        RELEASE_VERSION: ${{ inputs.version }}
+      run: node "$GITHUB_ACTION_PATH/publish-package.mjs" "release/$RELEASE_ARCHIVE" "$RELEASE_VERSION"
+    - name: Deliver the same archive on GitHub
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RELEASE_VERSION: ${{ inputs.version }}
+        RELEASE_ARCHIVE: ${{ inputs.archive }}
+        RELEASE_OPERATION: ${{ steps.github-release.outputs.operation }}
+        PRERELEASE: ${{ steps.github-release.outputs.prerelease }}
+      shell: bash
+      run: |
+        tag="v$RELEASE_VERSION"
+        refs=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+        tagged_commit=$(awk '$2 ~ /\^\{\}$/ { peeled = $1; next } NF { tag = $1 } END { print (peeled ? peeled : tag) }' <<< "$refs")
+        if [[ "$RELEASE_OPERATION" == create ]]; then
+          if [[ -z "$tagged_commit" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" --silent
+          else
+            test "$tagged_commit" = "$GITHUB_SHA"
+          fi
+          flags=(--latest)
+          if [[ "$PRERELEASE" == true ]]; then flags=(--prerelease); fi
+          gh release create "$tag" "release/$RELEASE_ARCHIVE" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/provider-notes.md" "${flags[@]}"
+        elif [[ "$RELEASE_OPERATION" == upload ]]; then
+          test "$tagged_commit" = "$GITHUB_SHA"
+          gh release upload "$tag" "release/$RELEASE_ARCHIVE"
+        else
+          test "$RELEASE_OPERATION" = verified
+          test "$tagged_commit" = "$GITHUB_SHA"
+        fi

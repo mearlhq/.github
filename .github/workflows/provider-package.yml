@@ -1,0 +1,92 @@
+name: Verify a Provider package
+
+on:
+  workflow_call:
+    inputs:
+      profile:
+        description: Archive checks (standard, mobile, desktop, or ego)
+        type: string
+        default: standard
+      version:
+        description: Version in package.json for a release run
+        type: string
+        default: ''
+    outputs:
+      archive:
+        description: Filename of the verified archive
+        value: ${{ jobs.package.outputs.archive }}
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ${{ inputs.profile == 'desktop' && 'macos-latest' || 'ubuntu-latest' }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      archive: ${{ steps.package.outputs.archive }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Check the package version and install locked dependencies
+        shell: bash
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version=$(node -p 'require("./package.json").version')
+          if [[ -n "$REQUESTED_VERSION" ]]; then
+            [[ "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]
+            test "$version" = "$REQUESTED_VERSION"
+          fi
+          pnpm install --frozen-lockfile --ignore-scripts
+      - name: Typecheck and verify the installable archive
+        id: package
+        shell: bash
+        env:
+          PROVIDER_PROFILE: ${{ inputs.profile }}
+        run: |
+          pnpm typecheck
+          name=$(node -p 'require("./package.json").name')
+          version=$(node -p 'require("./package.json").version')
+          [[ "$name" =~ ^@mearl/provider-[a-z0-9-]+$ ]]
+          archive="mearl-${name#@mearl/}-$version.tgz"
+          directory="$RUNNER_TEMP/provider"
+          mkdir -p "$directory"
+
+          if [[ "$PROVIDER_PROFILE" == desktop ]]; then
+            npm pack --pack-destination "$directory"
+            node tests/verify-package.mjs "$directory/$archive"
+          else
+            pnpm test
+            pnpm build
+            pnpm pack --pack-destination "$directory"
+            files=(package/LICENSE package/dist/runtime.js)
+            case "$PROVIDER_PROFILE" in
+              standard) ;;
+              mobile)
+                files+=(package/native/ios-simulator/SimulatorControl.swift package/native/ios-simulator/SimulatorControl.xcodeproj/project.pbxproj)
+                ;;
+              ego)
+                files+=(package/dist/worker.js package/dist/THIRD_PARTY_NOTICES.txt)
+                ;;
+              *) echo "Unknown Provider profile: $PROVIDER_PROFILE"; exit 1 ;;
+            esac
+            tar -tf "$directory/$archive" "${files[@]}"
+          fi
+
+          (cd "$directory" && shasum -a 256 "$archive" > SHA256SUMS)
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: inputs.version != ''
+        with:
+          name: verified-provider-package
+          path: ${{ runner.temp }}/provider/
+          if-no-files-found: error
